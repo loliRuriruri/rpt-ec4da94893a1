@@ -1,0 +1,1184 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+make_daily.py : 13시 텔레그램 데일리 루틴 산출물 -> HTML/PDF 리포트 + index.html 갱신
+
+입력 (기본: /workspace/tg-digest/YYYY-MM-DD/)
+  analysis.md : ChatGPT 「@주식분석 3.7.1」 분석 전문 (## 섹션 / ### 종목 구조)
+  report.md   : 수집 리포트 (■ 1~5 섹션, [N위] TOP5, ①~⑳ 특징주, [블록] 매크로, 출처 라인)
+
+출력 (기본: /workspace/report-site/)
+  daily-YYYY-MM-DD.html / .pdf / -preview.png, index.html 최상단 항목 추가(같은 날짜면 교체)
+
+사용:
+  python3 /workspace/report-site/make_daily.py --date 2026-10-08
+  python3 /workspace/report-site/make_daily.py --date 2026-10-08 --src /path/to/dir --no-pdf
+
+규칙: 숫자는 입력 파일 그대로만 사용(새 숫자 생성 금지), em dash 금지, 채팅 군더더기 제거.
+"""
+import argparse, datetime, html, os, re, subprocess, sys
+from collections import OrderedDict
+
+SITE = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------- channels
+CH = OrderedDict([
+    ('insidertracking', ('미국 주식 인사이더', '#2563eb', ['미국 주식 인사이더'])),
+    ('corevalue',       ('가치투자클럽', '#059669', ['가치투자클럽'])),
+    ('darthacking',     ('AWAKE 공시정리', '#d97706', ['AWAKE 실시간 주식 공시 정리채널', 'AWAKE 공시정리', 'AWAKE'])),
+    ('YeouidoStory2',   ('여의도스토리 Ver2.0', '#7c3aed', ['여의도스토리 Ver2.0', '여의도스토리'])),
+    ('sunstudy1111',    ('선진짱 주식공부방', '#db2777', ['선진짱 주식공부방', '선진짱'])),
+])
+CH_ORDER = {k: i for i, k in enumerate(CH)}
+def chname(u): return CH.get(u, (u, '#64748b', [u]))[0]
+def chcol(u):  return CH.get(u, (u, '#64748b', [u]))[1]
+def ch_by_alias(s):
+    s = s.strip()
+    for u, (_, _, al) in CH.items():
+        for a in al:
+            if s.startswith(a) or a.startswith(s):
+                return u
+    return None
+ALIAS_RE = '|'.join(sorted({re.escape(a) for v in CH.values() for a in v[2]}, key=len, reverse=True))
+
+WEEK = '월화수목금토일'
+CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳'
+
+# ---------------------------------------------------------------- text utils
+def norm(s):
+    """Final text normalisation: no em/en dashes, no stray markdown."""
+    s = s.replace('**', '').replace('&#x20;', '').replace('\\~', '~').replace('\\&', '&').replace('\\*', '*')
+    s = re.sub(r'\s+—\s+', ': ', s).replace('—', ': ').replace('―', ': ').replace('–', '-')
+    return s.strip()
+def esc(s): return html.escape(norm(s), quote=True)
+MDLINK = re.compile(r'\[([^\]\n]{1,120})\]\((https?://[^)\s]+)\)')
+def rich(s):
+    """esc() + inline markdown links [text](url) -> <a> (utm 꼬리 제거)."""
+    out = []; pos = 0; s = norm(s)
+    for m in MDLINK.finditer(s):
+        out.append(html.escape(s[pos:m.start()], quote=True))
+        url = re.sub(r'[?&]utm_source=chatgpt\.com$', '', m.group(2))
+        out.append(f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(m.group(1), quote=True)}</a>')
+        pos = m.end()
+    out.append(html.escape(s[pos:], quote=True))
+    return ''.join(out)
+
+GPT_START = re.compile(r'^(강세 조건|약세 조건|신규 투자자|기존 보유자|단기 트레이더|투자\s?판정|투자\s?전략|투자 시사점|다음 확인|핵심 관찰|핵심 판단|핵심 선행지표|판정|신규 매수|대응)')
+GPT_HAS = re.compile(r'(신규\s?매수를|진입해야|추격은 신중|관망이 합리적)')
+RISK_START = re.compile(r'^(다만|그러나|하지만|문제는|반면|단,|특히 총부채|그럼에도)')
+RISK_HAS = re.compile(r'(위험|리스크|부담|반증|우려|희석|적자|손실|약화|해서는 안|하면 안|볼 수 없|단정할 수 없|별개|과도하다)')
+FILLER = re.compile(r'^(원하시면|원하신다면|필요하시면|필요하면|추가로 원하|좋습니다|네[,.]|안녕하세요|알겠습니다|물론입니다)|예약할 수 있습니다|해드릴 수 있습니다|말씀해 주세요|알려주세요')
+
+# ---------------------------------------------------------------- analysis.md
+IMG_LINE = re.compile(r'^!?\[[^\]]*\]\((?:https?://images\.openai\.com/[^)]*|[^)\s]+\.(?:png|jpe?g|gif|webp)(?:\?[^)]*)?)\)$', re.I)
+FILE_CITE = re.compile(r'^[\w\-.]+\.(?:txt|md|pdf|csv|json|xlsx?)$', re.I)
+SRC_CHIP = re.compile(r'^출처\s*:\s*(\S.{0,58})$')
+CHART_AXIS = re.compile(r'\d{12,}|(?:[+\-−]?\d+(?:\.\d+)?%){4,}')   # 차트 축 눈금이 한 줄로 붙은 잔재
+STAT_CHG = re.compile(r'^[+\-−]?\d[\d.,]*\s*(?:%p?|원|달러|bp)?$')
+def _is_dom(s): return bool(re.match(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$', s, re.I))
+
+def clean_analysis(text):
+    lines = text.replace('\r', '').split('\n')
+    out = []; i = 0
+    seen_title = False
+    while i < len(lines):
+        ln = lines[i]; st = ln.strip()
+        # 본문 이미지 카드 (images.openai.com 등) / 업로드 파일 인용칩 -> 제거
+        if IMG_LINE.match(st) or FILE_CITE.match(st) or CHART_AXIS.search(re.sub(r'\(?https?://[^\s)]+\)?', '', st)):
+            i += 1; continue
+        # '출처: wsj.com' = ChatGPT 인용칩을 정리한 줄 -> 교차확인 칩
+        m = SRC_CHIP.match(st)
+        if m and not st.startswith(('출처: http', '출처: [')):
+            nm = m.group(1).strip().rstrip('.')
+            out.append('@@VREF ' + nm + '|' + (re.sub(r'^www\.', '', nm) if _is_dom(nm) else ''))
+            i += 1; continue
+        # #### 소제목
+        if re.match(r'^#{4,6}\s+\S', st):
+            out.append('@@H4 ' + re.sub(r'^#{4,6}\s+', '', st).replace('**', '').strip()); i += 1; continue
+        # ChatGPT 숫자 카드: '라벨' / '# 값' / '+1.2%' -> '- 라벨: 값 (+1.2%)'
+        if st.startswith('# ') and seen_title:
+            val = st[2:].strip().replace('**', '')
+            lab = ''
+            k = len(out) - 1
+            while k >= 0 and not out[k]: k -= 1
+            if k >= 0 and len(out[k]) <= 30 and not out[k].startswith(('@@', '- ', '|', '#')) and not out[k].endswith(('.', '다', ':')):
+                lab = out[k]; del out[k:]
+            j = i + 1
+            while j < len(lines) and not lines[j].strip(): j += 1
+            chg = ''
+            if j < len(lines) and STAT_CHG.match(lines[j].strip()):
+                chg = lines[j].strip(); i = j
+            out.append('')
+            out.append('- ' + (f'{lab}: ' if lab else '') + val + (f' ({chg})' if chg else ''))
+            i += 1; continue
+        if st.startswith('# '):
+            seen_title = True
+        st = re.sub(r'`([^`\n]+)`', r'\1', st)
+        m = re.match(r'^\[image\]\((.*)\)$', st)
+        if m:
+            dm = re.search(r'domain=https?://([^&\\)\s]+)', m.group(1))
+            dom = dm.group(1).rstrip('/') if dm else ''
+            dom = re.sub(r'^www\.', '', dom)
+            j = i + 1
+            while j < len(lines) and not lines[j].strip(): j += 1
+            name = ''
+            if j < len(lines):
+                cand = lines[j].strip()
+                if len(cand) < 70 and not cand.startswith(('#', '- ', '[image]')):
+                    name = cand.rstrip(':').strip(); j += 1
+            k = j
+            while k < len(lines) and not lines[k].strip(): k += 1
+            if k < len(lines) and re.match(r'^\+\d+$', lines[k].strip()):
+                j = k + 1
+            out.append('@@VREF ' + (name or dom) + '|' + dom)
+            i = j; continue
+        if re.match(r'^\+\d+$', st):
+            i += 1; continue
+        st2 = st.replace('&#x20;', '').replace('\\~', '~').replace('\\&', '&').replace('**', '').strip()
+        out.append(('- ' + st2[2:]) if st2.startswith('- ') else st2)
+        i += 1
+    return out
+
+def parse_blocks(lines):
+    """lines -> list of blocks: {'t':'p'|'ul'|'label'|'meta', 'text'/'items', 'vrefs'}"""
+    blocks = []; para = []; tbl = []
+    def flush():
+        if para:
+            blocks.append({'t': 'p', 'text': ' '.join(para), 'vrefs': []}); para.clear()
+        if tbl:
+            blocks.append(make_table(tbl)); tbl.clear()
+    for ln in lines:
+        if not ln:
+            flush(); continue
+        if ln.startswith('|') and ln.rstrip().endswith('|') and ln.count('|') >= 3:
+            if para: flush()
+            tbl.append(ln); continue
+        if tbl: flush()
+        if ln.startswith('@@H4 '):
+            flush()
+            blocks.append({'t': 'label', 'text': ln[5:].strip(), 'h4': True, 'vrefs': []}); continue
+        if ln.startswith('@@VREF '):
+            flush()
+            nm, dom = ln[7:].split('|', 1)
+            if blocks:
+                b = blocks[-1]
+                (b['items'][-1]['vrefs'] if b['t'] == 'ul' else b['vrefs']).append((nm, dom))
+            continue
+        if ln.startswith('- '):
+            flush()
+            it = {'text': ln[2:].strip(), 'vrefs': []}
+            if blocks and blocks[-1]['t'] == 'ul':
+                blocks[-1]['items'].append(it)
+            else:
+                blocks.append({'t': 'ul', 'items': [it], 'vrefs': []})
+            continue
+        para.append(ln)
+    flush()
+    # labels / meta / filler
+    res = []
+    for b in blocks:
+        if b['t'] == 'p':
+            tx = b['text']
+            if FILLER.search(tx):
+                continue
+            if re.match(r'^(언급 \d+건|판정\s*:)', tx) or VERDICT_LINE.match(tx):
+                b['t'] = 'meta'
+            elif len(tx) <= 30 and ':' not in tx and not tx.endswith(('.', '다')) and not b['vrefs'] and ' — ' not in tx:
+                b['t'] = 'label'
+        res.append(b)
+    return res
+
+VERDICT_LINE = re.compile(r'^(?:현재|최종|투자)\s*판정\s*:\s*(\S[^.:]{0,14})$')
+
+def make_table(rows):
+    """markdown table lines -> {'t':'table','head':[..],'rows':[[..]],'text':flat}"""
+    cells = []
+    for r in rows:
+        c = [x.strip() for x in r.strip().strip('|').split('|')]
+        cells.append(c)
+    head = []
+    if len(cells) >= 2 and all(re.match(r'^:?-{2,}:?$', x) for x in cells[1] if x):
+        head = cells[0]; body = cells[2:]
+    else:
+        body = [c for c in cells if not all(re.match(r'^:?-{2,}:?$', x) for x in c if x)]
+        # 구분선 없는 2열 키-값 표
+    body = [c for c in body if not all(re.match(r'^:?-{2,}:?$', x) for x in c if x)]
+    flat = ' '.join(' '.join(c) for c in ([head] if head else []) + body)
+    return {'t': 'table', 'head': head, 'rows': body, 'text': flat, 'vrefs': []}
+
+def strip_heading(t):
+    t = re.sub(r'^[^\w(]*', '', t)            # leading emoji
+    t = re.sub(r'^\d+\.\s*', '', t)
+    return t.strip()
+
+def split_name(title):
+    """'① 삼성전자 (005930) — 실적 확장' -> (name, code, tag)"""
+    t = title.strip()
+    t = re.sub('^[' + CIRC + r']\s*', '', t)
+    t = re.sub(r'^\d+(?:-\d+)?\.\s+(?=\S)', '', t)
+    sep = re.search(r' — |\s+-\s+', t)
+    left, tag = (t[:sep.start()], t[sep.end():]) if sep else (t, '')
+    m = re.match(r'^(.*?)\s*\(([^)]+)\)\s*$', left)
+    name, code = (m.group(1), m.group(2)) if m else (left, '')
+    return name.strip(), code.strip(), tag.strip()
+
+def parse_meta(text):
+    d = {'verdict': '', 'mention': '', 'channels': '', 'extra': []}
+    for part in [p.strip() for p in text.split('·')]:
+        if part.startswith('판정') or VERDICT_LINE.match(part):
+            d['verdict'] = part.split(':', 1)[1].strip()
+        elif re.match(r'^언급 \d+건', part):
+            d['mention'] = part.replace('언급', '').strip()
+        elif re.match(r'^\d+개 채널', part):
+            d['channels'] = part
+        elif part:
+            d['extra'].append(part)
+    return d
+
+PSEUDO = re.compile(r'^([^:.]{2,45}?) — ([^:.]{1,20})$')
+
+def parse_analysis(path):
+    lines = clean_analysis(open(path, encoding='utf-8').read())
+    A = {'title': '', 'asof': '', 'asof_note': '', 'sections': [], 'pre': []}
+    cur = None; sub = None
+    buf = []
+    def close_sub():
+        nonlocal sub, buf
+        tgt = sub if sub is not None else cur
+        if tgt is not None:
+            tgt.setdefault('lines', []).extend(buf)
+        buf = []
+    for ln in lines:
+        if ln.startswith('# ') and not A['title']:
+            A['title'] = ln[2:].strip(); continue
+        if not A['sections'] and cur is None and 'KST' in ln and '|' in ln:
+            m = re.search(r'(\d{4}\.\d{2}\.\d{2} \d{1,2}:\d{2}) KST', ln)
+            if m: A['asof'] = m.group(1) + ' KST'
+            A['pre'].append(ln)
+            continue
+        if not A['sections'] and cur is None:
+            A['pre'].append(ln)
+        if ln.startswith('## '):
+            close_sub(); sub = None
+            cur = {'raw': ln[3:].strip(), 'title': strip_heading(ln[3:]), 'subs': [], 'lines': []}
+            A['sections'].append(cur); continue
+        if ln.startswith('### ') and cur is not None:
+            close_sub()
+            sub = {'title': ln[4:].strip(), 'lines': []}
+            cur['subs'].append(sub); continue
+        if cur is not None and PSEUDO.match(ln) and (sub is None or sub.get('pseudo')) and not re.match(r'^\d+$', (sub or {}).get('title', 'x')):
+            # 'X — 판정' 형태의 굵은 제목 줄 (### 없이 쓰는 경우)
+            if not cur['subs'] or sub is None or sub.get('pseudo'):
+                close_sub()
+                m = PSEUDO.match(ln)
+                sub = {'title': m.group(1).strip(), 'verdict': m.group(2).strip(), 'pseudo': True, 'lines': []}
+                cur['subs'].append(sub); continue
+        buf.append(ln)
+    close_sub()
+    for s in A['sections']:
+        s['blocks'] = parse_blocks(s.get('lines', []))
+        for sb in s['subs']:
+            sb['blocks'] = parse_blocks(sb.get('lines', []))
+            sb['name'], sb['code'], sb['tag'] = split_name(sb['title'])
+            sb['meta'] = {'verdict': sb.get('verdict', ''), 'mention': '', 'channels': '', 'extra': []}
+            keep = []
+            for b in sb['blocks']:
+                if b['t'] == 'meta':
+                    md = parse_meta(b['text'])
+                    for k in ('verdict', 'mention', 'channels'):
+                        if md[k]: sb['meta'][k] = md[k]
+                    sb['meta']['extra'] += md['extra']
+                else:
+                    keep.append(b)
+            sb['blocks'] = keep
+    return A
+
+# ---------------------------------------------------------------- report.md
+SRC_RE = re.compile(r'(?:출처:\s*)?(?:(' + ALIAS_RE + r')\s+)?(\d{1,2}:\d{2})\s+(https://t\.me/(\w+)/(\d+))')
+
+def parse_report(path, date):
+    R = {'window': '', 'win_start': None, 'chan': OrderedDict(), 'chan_note': '', 'notes': [],
+         'top': [], 'next': '', 'groups': [], 'oneline': '', 'sec_titles': {}}
+    secno = 0; cur = None
+    def newg(sec, label, kind='item', **kw):
+        g = dict(sec=sec, label=label, kind=kind, text=[], rows=[], **kw)
+        R['groups'].append(g); return g
+    for raw in open(path, encoding='utf-8'):
+        ln = raw.rstrip('\n').strip()
+        m = re.match(r'^■\s*(\d+)\.\s*(.+)$', ln)
+        if m:
+            secno = int(m.group(1)); R['sec_titles'][secno] = m.group(2).strip(); cur = None
+            if secno == 1:
+                w = re.search(r'\(([^)]*~[^)]*KST)\)', ln)
+                if w: R['window'] = w.group(1).strip()
+            continue
+        if not ln: continue
+        # sources anywhere in the line
+        rows = []
+        for sm in SRC_RE.finditer(ln):
+            rows.append(dict(time=sm.group(2), url=sm.group(3), user=sm.group(4), mid=sm.group(5)))
+        body = SRC_RE.sub('', ln).strip()
+        body = re.sub(r'\s*출처:\s*$', '', body).strip()
+        if secno == 1:
+            if '게시물 수' in ln:
+                for cm in re.finditer(r'([^,(]+?)\(@(\w+)(?:,\s*([^)]*))?\)\s*(약\s*)?(\d+)건', ln):
+                    nm = cm.group(1).split(':')[-1].strip()
+                    R['chan'][cm.group(2)] = dict(name=nm, n=int(cm.group(5)), approx=bool(cm.group(4)), note=cm.group(3) or '')
+                tail = re.search(r'\d+건\s*\(([^)]*)\)\s*$', ln)
+                if tail: R['chan_note'] = tail.group(1)
+            else:
+                R['notes'].append(ln.replace('참고:', '').strip())
+            continue
+        if secno == 2:
+            m = re.match(r'^\[(\d+)위\]\s*(.+?)\s*:\s*(\d+)건\s*\((.*?)\)\s*(?:※.*)?$', ln)   # 꼬리 주석(※동수 등) 허용
+            if m:
+                bd = m.group(4)
+                parts = []
+                for pm in re.finditer(r'([^,.()]+?)\s+(\d+)(?=,|$)', bd.split('.', 1)[-1] if '.' in bd else bd):
+                    u = ch_by_alias(pm.group(1))
+                    if u: parts.append((u, int(pm.group(2))))
+                nch = re.match(r'^(\d+)개 채널', bd)
+                cur = newg(2, m.group(2).strip(), 'top', rank=int(m.group(1)), total=int(m.group(3)),
+                           parts=parts, breakdown=bd, nch=(int(nch.group(1)) if nch else len(parts)))
+                R['top'].append(cur); continue
+            if ln.startswith('차순위'):
+                R['next'] = ln.split(':', 1)[1].strip(); cur = None; continue
+        if secno == 3:
+            m = re.match('^([' + CIRC + r'])\s*(.+)$', ln)
+            if m:
+                cur = newg(3, m.group(2).strip(), 'item', num=m.group(1)); continue
+            m = re.match(r'^(기타 [^:]{1,10}):\s*(.*)$', ln)
+            if m:
+                cur = newg(3, m.group(1), 'bundle'); body = m.group(2)
+                body = SRC_RE.sub('', body).strip()
+        if secno == 4:
+            m = re.match(r'^\[([^\]]+)\]\s*(.*)$', ln)
+            if m:
+                cur = newg(4, m.group(1).strip(), 'macro'); body = SRC_RE.sub('', m.group(2)).strip()
+                body = re.sub(r'\s*출처:\s*$', '', body).strip()
+            elif ln.startswith('•') and cur is not None and cur['label'] == '주요 공시' or (ln.startswith('•') and rows and cur is not None and cur['kind'] in ('disc',)):
+                t = body.lstrip('• ').strip()
+                km = re.match(r'^([^:]{1,12}):\s*(\S+)', t)
+                lab = f"{km.group(1)} · {km.group(2)}" if km else t[:16]
+                g = newg(4, lab, 'disc', parent='주요 공시')
+                g['text'].append(t); g['rows'] += rows
+                continue
+        if secno == 5:
+            R['oneline'] += (' ' if R['oneline'] else '') + ln; continue
+        if cur is None: continue
+        if body:
+            cur['text'].append(body.lstrip('• ').strip())
+        cur['rows'] += rows
+    # date labels for times
+    ws = re.match(r'(\d+)/(\d+)\s+(\d{1,2}:\d{2})\s*~\s*(\d+)/(\d+)\s+(\d{1,2}:\d{2})', R['window'])
+    for g in R['groups']:
+        for r in g['rows']:
+            if ws:
+                hm = tuple(map(int, r['time'].split(':'))); st = tuple(map(int, ws.group(3).split(':')))
+                r['dlabel'] = (f"{ws.group(1)}/{ws.group(2)}" if hm >= st else f"{ws.group(4)}/{ws.group(5)}") + ' ' + r['time']
+            else:
+                r['dlabel'] = r['time']
+        g['rows'].sort(key=lambda r: (CH_ORDER.get(r['user'], 9), r['dlabel']))
+    R['groups'] = [g for g in R['groups'] if g['rows'] or g['text']]
+    for i, g in enumerate(R['groups']):
+        g['id'] = f'src-{i + 1}'; g['used'] = False
+    return R
+
+# ---------------------------------------------------------------- matching
+def nkey(s): return re.sub(r'[\s()\[\]·,]', '', s).lower()
+
+def find_groups(R, name, code='', secs=(2, 3, 4), allow_body=True):
+    names = [n for n in re.split(r'[·/]', name) if n.strip()] or [name]
+    keys = [nkey(n) for n in names] + ([nkey(code)] if code and not code.isdigit() else [])
+    hits = []
+    for g in R['groups']:
+        if g['sec'] not in secs: continue
+        lab = nkey(g['label'])
+        if any(k and (k in lab or (len(lab) >= 2 and lab in k and g['kind'] == 'top')) for k in keys):
+            hits.append((g, None))
+    if hits or not allow_body:
+        return hits
+    for tier in (lambda g: g['sec'] == 3, lambda g: g['kind'] == 'disc', lambda g: g['kind'] == 'macro'):
+        for g in R['groups']:
+            if g['kind'] == 'top' or not tier(g): continue
+            txt = ' '.join(g['text'])
+            found = [n.strip() for n in names if n.strip() and n.strip() in txt]
+            if not found: continue
+            if g['kind'] in ('bundle', 'macro') or '묶음' in g['label'] or g['label'].startswith('기타'):
+                clauses = [c for t in g['text'] for c in split_clauses(t) if any(n in c for n in found)]
+                g['partial'] = True
+                hits.append((g, clauses))
+            else:
+                hits.append((g, None))
+        if hits:
+            break
+    return hits
+
+def split_clauses(t):
+    out = []; depth = 0; cur = ''
+    i = 0
+    while i < len(t):
+        ch = t[i]
+        if ch in '([': depth += 1
+        if ch in ')]': depth = max(0, depth - 1)
+        if depth == 0 and t.startswith(', ', i):
+            out.append(cur); cur = ''; i += 2; continue
+        if depth == 0 and t.startswith('. ', i):
+            out.append(cur + '.'); cur = ''; i += 2; continue
+        cur += ch; i += 1
+    if cur: out.append(cur)
+    return [c.strip() for c in out if c.strip()]
+
+# ---------------------------------------------------------------- render helpers
+def vref_html(vrefs):
+    return ''.join(f'<span class="vref" title="{esc(d)}">교차확인 · {esc(n)}</span>' for n, d in vrefs)
+
+def flow_html(tx):
+    segs = [s.strip() for s in tx.split('→')]
+    tail = ''
+    m = re.search(r'(이라는|라는)\s', segs[-1])
+    if m:
+        tail = segs[-1][m.start():]; segs[-1] = segs[-1][:m.start()]
+    chips = '<em>→</em>'.join(f'<span>{esc(re.sub("^[" + CIRC + r"]\s*", "", s))}</span>' for s in segs if s)
+    return f'<div class="flow">{chips}</div>' + (f'<p class="note">… {esc(tail)}</p>' if tail else '')
+
+def p_html(b, cls=''):
+    tx = b['text']
+    if tx.count('→') >= 2:
+        return flow_html(tx) + (vref_html(b['vrefs']) and f'<p>{vref_html(b["vrefs"])}</p>')
+    c = f' class="{cls}"' if cls else ''
+    return f'<p{c}>{rich(tx)}{vref_html(b["vrefs"])}</p>'
+
+def table_html(b):
+    head = b.get('head') or []
+    ncol = max([len(head)] + [len(r) for r in b['rows']] + [1])
+    num = re.compile(r'^[+\-−$₩]?[\d,.]+\s*(%p?|원|달러|조\s*원|억\s*원|x|배)?$')
+    th = ('<tr>' + ''.join(f'<th>{rich(h)}</th>' for h in head) + '</tr>') if head else ''
+    trs = ''.join('<tr>' + ''.join(f'<td{" class=\"n\"" if num.match(norm(c)) else ""}>{rich(c)}</td>' for c in (r + [''] * (ncol - len(r)))) + '</tr>' for r in b['rows'])
+    return f'<div class="mdt"><table>{th}{trs}</table></div>{vref_html(b["vrefs"]) and "<p>" + vref_html(b["vrefs"]) + "</p>"}'
+
+def ul_html(b, cls=''):
+    items = []
+    for it in b['items']:
+        tx = norm(it['text'])
+        m = re.match(r'^([^:]{1,18}):\s*(.+)$', tx)
+        inner = f'<b>{html.escape(m.group(1))}</b>: {rich(m.group(2))}' if m and '](' not in m.group(1) else rich(tx)
+        items.append(f'<li>{inner}{vref_html(it["vrefs"])}</li>')
+    c = f' class="{cls}"' if cls else ''
+    return f'<ul{c}>' + ''.join(items) + '</ul>'
+
+def blocks_html(blocks):
+    out = []
+    for b in blocks:
+        if b['t'] == 'p': out.append(p_html(b))
+        elif b['t'] == 'ul': out.append(ul_html(b))
+        elif b['t'] == 'label': out.append(f'<h4 style="margin-top:10px">{esc(b["text"])}</h4>')
+        elif b['t'] == 'meta': out.append(f'<p class="note">{esc(b["text"])}</p>')
+        elif b['t'] == 'table': out.append(table_html(b))
+    return ''.join(out)
+
+def verdict_chips(sb):
+    vd = (sb.get('meta') or {}).get('verdict', '')
+    return f'<div class="chips"><div class="vchip main"><span>GPT 판정</span><b>{esc(vd)}</b></div></div>' if vd else ''
+
+def theme_html(sb, icon=None):
+    return (f'<div class="theme"><div class="th"><span class="ic">{icon or icon_for(sb["title"])}</span><h3>{esc(sb["title"])}</h3><span class="pill gpt">GPT 분석</span></div>'
+            f'{verdict_chips(sb)}{blocks_html(sb["blocks"])}</div>')
+
+def links_html(g):
+    return ''.join(f' <a class="fs" href="{esc(r["url"])}" target="_blank" rel="noopener">{esc(chname(r["user"]))} {esc(r["dlabel"])}</a>' for r in g['rows'])
+
+def chips_for(R, groups):
+    rows = []; seen = set(); ids = []
+    for g in groups:
+        g['used'] = True; ids.append(g['id'])
+        for r in g['rows']:
+            if r['url'] in seen: continue
+            seen.add(r['url']); rows.append(r)
+    if not rows and not ids: return ''
+    out = [f'<a class="schip" style="--c:{chcol(r["user"])}" href="{esc(r["url"])}" target="_blank" rel="noopener"><i></i>{esc(chname(r["user"]))} · {esc(r["dlabel"])}</a>' for r in rows]
+    more = f'<a class="srcmore" href="#{ids[0]}">부록 보기</a>' if ids else ''
+    return f'<div class="srcline"><span class="srclab">출처 {len(rows)}건</span>{"".join(out)}{more}</div>'
+
+def classify(b):
+    if b['t'] == 'table': return None
+    tx = b['text'] if b['t'] in ('p', 'label', 'meta') else ' '.join(i['text'] for i in b['items'])
+    if b['t'] == 'ul':
+        heads = [i['text'] for i in b['items']]
+        if sum(1 for h in heads if GPT_START.match(h)) >= max(1, len(heads) // 2): return 'gpt'
+        return None
+    if GPT_START.match(tx) or GPT_HAS.search(tx): return 'gpt'
+    if RISK_START.match(tx) or RISK_HAS.search(tx): return 'risk'
+    return 'thesis'
+
+def card_html(R, sb, rank_label, alt=False, groups=None, clauses=None, top=None):
+    # split blocks into boxes, keeping order; ul without own class follows previous
+    boxes = OrderedDict([('thesis', []), ('cat', []), ('risk', []), ('gpt', [])])
+    last = 'thesis'; pending = []
+    seg = None
+    for b in sb['blocks']:
+        if b.get('h4'):
+            ht = b['text']
+            seg = ('gpt' if re.search(r'(투자\s?판단|투자\s?판정|행동\s?판정|투자\s?전략|행동\s?전략|대응|최종 행동)', ht)
+                   else 'risk' if re.search(r'(위험|리스크|약점|우려)', ht) else 'thesis')
+            boxes[seg].append(b); last = seg; continue
+        if seg is not None:
+            boxes[seg].append(b); continue
+        if b['t'] == 'label':
+            pending.append(b); continue
+        c = classify(b) or last
+        if b['t'] == 'p' and b['text'].endswith(':'):
+            c = last if c == 'thesis' else c
+        boxes[c] += pending + [b]; pending = []; last = c
+    if pending: boxes[last] += pending
+    cat_items = []
+    for g in (groups or []):
+        cl = (clauses or {}).get(g['id'])
+        if cl: cat_items += cl
+        else: cat_items += g['text']
+    meta = sb['meta']
+    chips = []
+    if meta['verdict']: chips.append(f'<div class="vchip main"><span>GPT 판정</span><b>{esc(meta["verdict"])}</b></div>')
+    for e in meta['extra']: chips.append(f'<div class="vchip"><span>비고</span><b>{esc(e)}</b></div>')
+    if top: chips.append(f'<div class="vchip"><span>채널 분포</span><b>{esc(top["breakdown"])}</b></div>')
+    blks = []
+    if boxes['thesis']: blks.append(('thesis', '핵심 논리', '<span class="pill gpt">GPT 분석</span>', blocks_html(boxes['thesis'])))
+    if cat_items: blks.append(('cat', '촉매 · 확인된 사실', '<span class="pill tg">채널 원문</span>', '<ul>' + ''.join(f'<li>{esc(t)}</li>' for t in cat_items) + '</ul>'))
+    if boxes['risk']: blks.append(('risk', '리스크 · 체크', '<span class="pill gpt">GPT 분석</span>', blocks_html(boxes['risk'])))
+    if boxes['gpt']: blks.append(('gpt', 'GPT 판단 · 대응', '<span class="pill gpt">GPT 분석</span>', blocks_html(boxes['gpt'])))
+    inner = []
+    for i, (cls, h, pill, body) in enumerate(blks):
+        full = ' full' if (len(blks) % 2 == 1 and i == len(blks) - 1) else ''
+        inner.append(f'<div class="blk {cls}{full}"><div class="blkhead"><h4>{h}</h4>{pill}</div>{body}</div>')
+    tag = ' · '.join(x for x in [sb['code'], sb['tag']] if x)
+    if top:
+        mc = f'<div class="mcount"><b>{top["total"]}건</b><small>{esc(meta["channels"] or (str(top["nch"]) + "개 채널"))}</small></div>'
+    else:
+        nsrc = len({r['url'] for g in (groups or []) for r in g['rows']})
+        mc = f'<div class="mcount"><b>출처 {nsrc}건</b><small>채널 원문 매칭</small></div>' if nsrc else ''
+    src = chips_for(R, groups or [])
+    return (f'<article class="card"><div class="ch"><span class="rank{" alt" if alt else ""}">{esc(rank_label)}</span>'
+            f'<h3>{esc(sb["name"])}</h3><span class="tag">{esc(tag)}</span>{mc}</div>'
+            f'<div class="cb"><div class="chips">{"".join(chips)}</div><div class="grid4">{"".join(inner)}</div>{src}</div></article>')
+
+def mention_svg(top, W=760, L=150, R_=96, fs=14, cls='chart wide'):
+    rowh = 40; topm = 8
+    bw = W - L - R_
+    mx = max([t['total'] for t in top] + [4]); mx = ((mx + 3) // 4) * 4
+    H = topm + rowh * len(top) + 34
+    s = [f'<svg class="{cls}" viewBox="0 0 {W} {H}" role="img" aria-label="최다 언급 종목 막대그래프" xmlns="http://www.w3.org/2000/svg">']
+    step = 2 if mx <= 12 else 4
+    for t in range(0, mx + 1, step):
+        x = L + bw * t / mx
+        s.append(f'<line x1="{x:.1f}" y1="{topm - 4}" x2="{x:.1f}" y2="{topm + rowh * len(top)}" stroke="#e5e7eb" stroke-width="1"/>')
+        s.append(f'<text x="{x:.1f}" y="{topm + rowh * len(top) + 16}" font-size="11" fill="#94a3b8" text-anchor="middle">{t}</text>')
+    for i, t in enumerate(top):
+        y = topm + i * rowh + 6; h = 25
+        s.append(f'<text x="{L - 8}" y="{y + h / 2 + 5}" font-size="{fs}" font-weight="700" fill="#0f172a" text-anchor="end">{esc(t["label"])}</text>')
+        x = L
+        parts = t['parts'] or [('other', t['total'])]
+        for u, n in parts:
+            w = bw * n / mx
+            s.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" fill="{chcol(u)}"><title>{esc(chname(u))} {n}건</title></rect>')
+            if w >= 20:
+                s.append(f'<text x="{x + w / 2:.1f}" y="{y + h / 2 + 4.5}" font-size="12" font-weight="700" fill="#fff" text-anchor="middle">{n}</text>')
+            x += w
+        s.append(f'<text x="{x + 8:.1f}" y="{y + h / 2 + 5}" font-size="{fs + 1}" font-weight="800" fill="#0f172a">{t["total"]}건</text>')
+    s.append(f'<text x="{L + bw / 2}" y="{H - 2}" font-size="11" fill="#94a3b8" text-anchor="middle">언급 게시물 수 (5개 채널 합산)</text></svg>')
+    return ''.join(s)
+
+ICONS = [('금리', '🏦'), ('메모리', '💾'), ('수급', '💰'), ('유가', '🛢'), ('환율', '💱'), ('반도체', '🔬'), ('AI', '🤖'), ('바이오', '🧬'), ('전력', '⚡')]
+def icon_for(t):
+    for k, v in ICONS:
+        if k in t: return v
+    return '📊'
+
+EXTRA_CSS = r"""
+.vref{display:inline-block;font-size:11px;font-weight:700;color:#475569;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:5px;padding:0 6px;margin-left:6px;white-space:nowrap;vertical-align:1px}
+.concl .vref{background:rgba(255,255,255,.12);color:#cbd5e1;border-color:rgba(255,255,255,.2)}
+.tiers.t5{grid-template-columns:repeat(5,1fr)}
+.tier .tv{display:inline-block;font-size:12px;font-weight:800;border-radius:6px;padding:0 7px;margin-top:4px;background:#ecfdf5;color:#047857}
+.tier .tv.c{background:#fff7ed;color:#c2410c}
+.minis{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.mini p{font-size:14px;margin:0 0 6px}
+.mini .srcline{margin-top:8px;padding-top:8px}
+.scens{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.scen{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;border-top:5px solid #94a3b8}
+.scen.bull{border-top-color:#dc2626} .scen.bull .sn{color:#dc2626}
+.scen.base{border-top-color:#64748b} .scen.base .sn{color:#475569}
+.scen.bear{border-top-color:#2563eb} .scen.bear .sn{color:#2563eb}
+.scen .sn{font-size:13px;font-weight:900;margin-bottom:4px}
+.scen p{font-size:14px;margin:0}
+.sched{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.sched li{display:grid;grid-template-columns:170px 1fr;gap:12px;background:#fff;border:1px solid var(--line);border-left:4px solid var(--navy);border-radius:10px;padding:10px 14px;font-size:14.5px}
+.sched li b{color:var(--navy)}
+.oneline{background:#f8fafc;border:1px solid var(--line);border-left:5px solid #0284c7;border-radius:12px;padding:14px 18px;margin-top:14px;font-size:14.5px}
+.oneline .lab{font-size:12px;font-weight:900;color:#0284c7;letter-spacing:.04em}
+.mtable td.up{color:var(--up)} .mtable td.dn{color:var(--down)}
+.datanote{font-size:13px;color:var(--ink2);margin:8px 0 0}
+.mdt{overflow-x:auto;margin:8px 0 12px}
+.mdt table{font-size:13.5px}
+.mdt td.n{white-space:nowrap}
+.blk .mdt table,.box .mdt table{font-size:12.5px}
+@media screen and (max-width:760px){
+  .tiers.t5{grid-template-columns:1fr 1fr}
+  .minis,.scens{grid-template-columns:1fr}
+  .sched li{grid-template-columns:1fr;gap:2px}
+}
+@media print{ .scen,.sched li,.mini,.oneline,.vref{break-inside:avoid;page-break-inside:avoid} .mdt{overflow:visible} }
+"""
+
+# ---------------------------------------------------------------- page build
+def build(date, src, out_dir):
+    # 11/19~: @주식분석 3.7.1 project gone, digest uses Equity Intelligence 3.7.3.1
+    ENGINE = 'Equity Intelligence 3.7.3.1' if str(date) >= '2026-11-19' else '@주식분석 3.7.1'
+    A = parse_analysis(os.path.join(src, 'analysis.md'))
+    R = parse_report(os.path.join(src, 'report.md'), date)
+    d = datetime.date.fromisoformat(date)
+    wk = WEEK[d.weekday()]
+    secs = A['sections']
+    def find_sec(*keys):
+        for s in secs:
+            if any(k in s['title'] for k in keys): return s
+        return None
+    S_sum = secs[0] if secs else None
+    S_top = find_sec('최다 언급')
+    # 11/22: a sub-less section (e.g. '15. 수집 범위의 추가 사건과 우선순위') would be dropped by the S_str renderer
+    #        (it only renders ### subs), so only sections with subs qualify as the strategy section.
+    S_str = next((s for s in secs if any(k in s['title'] for k in ('우선순위', '행동 전략')) and s['subs']), None)
+    S_sch = find_sec('일정')
+    S_con = find_sec('결론')
+    S_mac = find_sec('매크로')
+
+    # ---------- tolerant extraction helpers (여러 분석 포맷 대응)
+    def all_blocks():
+        for s_ in secs:
+            for b in s_['blocks']: yield s_, None, b
+            for sb in s_['subs']:
+                for b in sb['blocks']: yield s_, sb, b
+    def split_verdict(rest):
+        mm = re.match(r'^(.+?)\s+(?:—|-|–)\s+(.+)$', rest)
+        return (mm.group(1).strip(), mm.group(2).strip()) if mm else (rest.strip(), '')
+    MKT_VD = re.compile(r'^((?:전체\s*)?(?:시장\s*)?최종\s*(?:시장\s*)?(?:행동\s*)?판정)\s*:\s*(\S.*)$')
+    def market_verdict():
+        """(label, verdict, reason, block) : 요약 섹션 우선, 없으면 '시장' 들어간 최종 판정 줄"""
+        cands = []
+        for s_, sb, b in all_blocks():
+            if b['t'] not in ('p', 'meta'): continue
+            mm = MKT_VD.match(b['text'])
+            if not mm: continue
+            in_sum = s_ is S_sum and sb is None
+            if not in_sum and '시장' not in mm.group(1): continue
+            cands.append((0 if in_sum else 1, mm.group(1), *split_verdict(mm.group(2)), b))
+        if not cands: return None
+        cands.sort(key=lambda c: c[0])
+        return cands[0][1:]
+    MVD = market_verdict()
+    def tables():
+        for s_, sb, b in all_blocks():
+            if b['t'] == 'table' and b['head']: yield s_, sb, b
+    def col(head, pat, avoid=None):
+        return next((i for i, h in enumerate(head) if re.search(pat, norm(h)) and not (avoid and re.search(avoid, norm(h)))), None)
+    VD_AVOID = r'(조건|변경|근거|이유|기준|확인|해자|국면|이벤트|수급|거래량|기술적|밸류|실적)'
+    VD_PATS = [r'최종\s*(행동|판정)', r'(신규\s*투자\s*행동|투자\s*행동|투자\s*판정|행동\s*판정|현재\s*판정|1차\s*판정|(?:현재|투자|최종)\s*판단)', r'판정']
+    def vcol(head):
+        for p_ in VD_PATS:
+            i_ = col(head, p_, VD_AVOID)
+            if i_ is not None: return i_
+        return None
+    def clean_name(n):
+        return re.sub(r'\s*\([^)]*\)\s*', '', norm(n)).strip()
+    # 종목별 GPT 판정: (1) 기존 최다 언급 카드 메타 (2) 표의 최종 행동/판정 열 (3) 종목 제목 아래 '판정: X' 줄
+    stock_vd = []   # (priority, key, verdict)
+    if S_top:
+        for sb in S_top['subs']:
+            if sb['meta']['verdict']: stock_vd.append((0, nkey(sb['name']), sb['meta']['verdict']))
+    for s_, sb, b in tables():
+        h = b['head']; ci = col(h, r'^(종목|대상|기업|회사)'); vi = vcol(h)
+        if ci is None or vi is None or ci == vi: continue
+        pr = 1 if '최종' in norm(h[vi]) else 3
+        for r in b['rows']:
+            if len(r) > max(ci, vi) and clean_name(r[ci]) and norm(r[vi]) and len(norm(r[vi])) <= 14:
+                stock_vd.append((pr, nkey(clean_name(r[ci])), norm(r[vi])))
+    def scoped_vd(blocks):
+        for b in blocks:
+            if b['t'] in ('p', 'meta'):
+                mm = re.match(r'^(?:(?:현재|최종|투자)\s*)?판정\s*:\s*(\S[^.:]{0,14})$', b['text'])
+                if mm: return mm.group(1).strip()
+        return ''
+    for s_ in secs:
+        nm = clean_name(split_name(s_['title'])[0])
+        if nm and len(nm) <= 20:
+            v = s_.get('subs') and next((sb['meta']['verdict'] or scoped_vd(sb['blocks']) for sb in s_['subs'] if sb['meta']['verdict'] or scoped_vd(sb['blocks'])), '')
+            v = scoped_vd(s_['blocks']) or v
+            if v: stock_vd.append((2, nkey(nm), v))
+        for sb in s_['subs']:
+            nm2 = clean_name(sb['name'])
+            if nm2 and len(nm2) <= 20 and not re.match(r'^\d', nm2):
+                v = sb['meta']['verdict'] or scoped_vd(sb['blocks'])
+                if v: stock_vd.append((2, nkey(nm2), v))
+    stock_vd.sort(key=lambda x: x[0])
+    def gpt_verdict(label):
+        lk = nkey(clean_name(label))
+        if not lk: return ''
+        for _, k, v in stock_vd:
+            if k and (k == lk or (len(k) >= 2 and len(lk) >= 2 and (k.startswith(lk) or lk.startswith(k)))):
+                return v
+        return ''
+    # 분석 기준시각
+    asof, asof_note = A['asof'], ''
+    pre_kv = {}
+    for ln in A['pre']:
+        if ln.startswith('|'):
+            c = [x.strip() for x in ln.strip().strip('|').split('|')]
+            if len(c) >= 2 and c[0] and not re.match(r'^:?-+:?$', c[0]): pre_kv[norm(c[0])] = norm(c[1])
+    scan = A['pre'] + [b['text'] for b in (S_sum['blocks'] if S_sum else []) if b['t'] in ('p', 'meta')][:6]
+    if not asof:
+        for ln in scan:
+            mm = re.search(r'(\d{4})[.-](\d{1,2})[.-](\d{1,2})\.?\s+(\d{1,2}:\d{2})\s*KST', ln)
+            if mm and re.search(r'기준', ln):
+                asof = f'{mm.group(1)}.{int(mm.group(2)):02d}.{int(mm.group(3)):02d} {mm.group(4)} KST'; break
+    if not asof:
+        win = next((v for k, v in pre_kv.items() if re.search(r'수집\s*(기간|구간)', k)), '') or R['window']
+        mm = re.search(r'(?:(\d{1,2})\s*[/.월]\s*)?(\d{1,2})\s*일?\s+(\d{1,2}:\d{2})\s*(?:KST)?\s*$', win.split('~')[-1].strip()) if '~' in win else None
+        if mm:
+            mo = mm.group(1) or (re.match(r'^\s*(\d{1,2})\s*[/.월]', win) or [None, None])[1] or d.month
+            asof = f'{d.year}.{int(mo):02d}.{int(mm.group(2)):02d} {mm.group(3)} KST'
+            asof_note = '수집 종료 시각 기준'
+    mk = next((v for k, v in pre_kv.items() if re.search(r'시장\s*기준', k)), '')
+    if mk: asof_note = ' · '.join(x for x in [asof_note, f'시장 기준: {mk}'] if x)
+    # 우선순위 표 (최종 우선순위 | 대상 | 최종 행동 | 이유)
+    prio_rows = []
+    for s_, sb, b in tables():
+        h = b['head']; pi = col(h, r'우선\s*순위'); ci = col(h, r'^(종목|대상|기업)'); vi = col(h, r'(최종\s*행동|판정|행동)', VD_AVOID)
+        if None in (pi, ci, vi): continue
+        ri = col(h, r'(이유|근거|핵심)')
+        prio_rows = [(norm(r[pi]), norm(r[ci]), norm(r[vi]), norm(r[ri]) if ri is not None and len(r) > ri else '') for r in b['rows'] if len(r) > max(pi, ci, vi)]
+
+    # ---------- channels / KPI
+    total_posts = sum(c['n'] for c in R['chan'].values())
+    approx = any(c['approx'] for c in R['chan'].values())
+    chans_html = ''.join(
+        f'<span class="chan" style="--c:{chcol(u)}"><i></i>{esc(c["name"])} <small>@{esc(u)} · {"약 " if c["approx"] else ""}{c["n"]}건</small></span>'
+        for u, c in R['chan'].items())
+    # US close table
+    mac_close = next((g for g in R['groups'] if g['sec'] == 4 and '마감' in g['label']), None)
+    close_rows, close_notes = [], []
+    if mac_close:
+        for t in mac_close['text']:
+            for sent in re.split(r'(?<=[.)\d%])\.\s+|\.\s*$', t):
+                sent = sent.strip().rstrip('.')
+                if not sent: continue
+                toks = split_clauses(sent)
+                parsed = [re.match(r'^(.+?)\s+([\d,]+(?:\.\d+)?)(?:\s+\(([+-]?[\d.]+%)\))?$', tk) for tk in toks]
+                if parsed and all(parsed) and not any(re.search(r'(에서|부터|까지)$', p.group(1)) or re.search(r'\d', p.group(1).replace('S&P500','').replace('러셀2000','').replace('10년물','').replace('30년물','').replace('2년물','')) for p in parsed):
+                    close_rows += [(p.group(1), p.group(2), p.group(3) or '') for p in parsed]
+                else:
+                    close_notes.append(sent)
+    kpis = [f'<div class="kpi"><div class="l">수집 채널</div><div class="v">{len(R["chan"]) or 5}개</div><div class="s">게시물 {"약 " if approx else ""}{total_posts}건</div></div>']
+    n_links = sum(len(g['rows']) for g in R['groups']); n_uniq = len({r['url'] for g in R['groups'] for r in g['rows']})
+    kpis.append(f'<div class="kpi"><div class="l">출처 링크</div><div class="v">{n_links}건</div><div class="s">고유 게시물 {n_uniq}개</div></div>')
+    if R['top']:
+        t1 = R['top'][0]
+        kpis.append(f'<div class="kpi"><div class="l">언급 1위</div><div class="v">{esc(t1["label"])}</div><div class="s">{t1["total"]}건 · {t1["nch"]}개 채널</div></div>')
+    want = ['나스닥', '10년물', 'WTI', 'S&P500', 'VIX', '다우']
+    got = 0
+    for w in want:
+        if got >= 3: break
+        row = next((r for r in close_rows if r[0].strip() == w), None)
+        if not row: continue
+        val = row[1] + ('%' if '년물' in w and not row[1].endswith('%') else '')
+        chg = row[2]; cls = 'up' if chg.startswith('+') else ('dn' if chg.startswith('-') else '')
+        kpis.append(f'<div class="kpi"><div class="l">{esc(("미국 " if "년물" in w else "") + w)} (미국 마감)</div><div class="v">{esc(val)}</div><div class="s {cls}">{esc(chg) if chg else "&nbsp;"}</div></div>')
+        got += 1
+
+    sections_html = []; toc = []; num = [0]
+    def add_sec(title, sub, body, pb=False):
+        num[0] += 1; n = f'{num[0]:02d}'; sid = f's{num[0]}'
+        short = re.sub(r'^오늘의\s*', '', norm(title).split(':')[0]).replace(' 및 행동 전략', '').replace('최다 언급 종목 분석', '종목 분석').replace(' 종합 판단', '').replace(' 이벤트', '')
+        toc.append(f'<a href="#{sid}">{n} {esc(short)}</a>')
+        sections_html.append(f'<section class="sec{" pb" if pb else ""}" id="{sid}"><div class="sh"><span class="no">{n}</span><h2>{esc(title)}</h2><span class="sub">{esc(sub)}</span></div>{body}</section>')
+
+    # ---------- tiers (from strategy section)
+    tiers_html = ''; tier_note = ''
+    if S_str:
+        tl = []
+        for sb in S_str['subs']:
+            if re.match(r'^\d+$', sb['title']) and sb['blocks']:
+                first = sb['blocks'][0]['text'] if sb['blocks'][0]['t'] != 'ul' else ''
+                nm, vd = (first.split(' — ', 1) + [''])[:2] if ' — ' in first else (first, '')
+                desc = ' '.join(b['text'] for b in sb['blocks'][1:] if b['t'] != 'ul')
+                tl.append((sb['title'], nm, vd, desc))
+        cls = ['t1', 't1', 't2', 't2', 't3', 't3', 'tu']
+        if tl:
+            tiers_html = f'<div class="tiers t5" style="grid-template-columns:repeat({min(len(tl),5)},1fr)">' + ''.join(
+                f'<div class="tier {cls[min(i, 6)]}"><div class="tl">{esc(n)}</div><div class="tn">{esc(nm)}</div>'
+                f'<span class="tv{" c" if "조건" in vd else ""}">{esc(vd)}</span><div class="td" style="margin-top:6px">{esc(ds)}</div></div>'
+                for i, (n, nm, vd, ds) in enumerate(tl)) + '</div>'
+        tier_note = ''.join(p_html(b, 'note') for b in S_str['blocks'] if b['t'] == 'p')
+    if not tiers_html and prio_rows:
+        cls = ['t1', 't1', 't2', 't2', 't3', 't3', 'tu']
+        tiers_html = f'<div class="tiers t5" style="grid-template-columns:repeat({min(len(prio_rows),5)},1fr)">' + ''.join(
+            f'<div class="tier {cls[min(i, 6)]}"><div class="tl">{esc(n if not n.isdigit() else n + "순위")}</div><div class="tn">{esc(nm)}</div>'
+            f'<span class="tv{" c" if "조건" in vd else ""}">{esc(vd)}</span><div class="td" style="margin-top:6px">{esc(ds)}</div></div>'
+            for i, (n, nm, vd, ds) in enumerate(prio_rows)) + '</div>'
+
+    # ---------- 01 summary
+    if S_sum:
+        verdict_lab, verdict_q = '오늘의 시장 판정', ''
+        main, side, howto = [], [], []
+        cur_side = None
+        if MVD:
+            lab_, vd_, why_, _ = MVD
+            if why_: verdict_lab, verdict_q = f'{lab_} · {vd_}', why_
+            else: verdict_q = vd_
+        sum_blocks = list(S_sum['blocks']); sum_subs = list(S_sum['subs'])
+        substantive = [b for b in sum_blocks if b['t'] in ('p', 'ul', 'table') and not (MVD and b is MVD[3])]
+        if not substantive and sum_subs:
+            # 요약이 ### 소제목 아래에만 있는 포맷: 핵심 결론 소제목을 본문으로
+            first = next((sb for sb in sum_subs if re.search(r'(핵심\s*결론|핵심\s*판단|종합\s*판단|요약|결론)', sb['title'])), sum_subs[0])
+            sum_subs.remove(first)
+            sum_blocks = [dict(b, t='h4l') if b['t'] == 'label' else b for b in first['blocks']]
+        for b in sum_blocks:
+            tx = b.get('text', '')
+            if MVD and b is MVD[3]:
+                continue
+            if b['t'] == 'h4l':
+                main.append(dict(b, t='label')); continue
+            if b['t'] == 'label':
+                cur_side = {'h': tx, 'blocks': []}; side.append(cur_side); continue
+            if b['t'] == 'p' and tx.startswith('단,'):
+                howto.append(b); continue
+            (cur_side['blocks'] if cur_side else main).append(b)
+        for sb in sum_subs:
+            side.append({'h': strip_heading(sb['title']), 'blocks': ([{'t': 'p', 'text': f'GPT 판정: {sb["meta"]["verdict"]}', 'vrefs': []}] if sb['meta']['verdict'] else []) + sb['blocks']})
+        body = f'<div class="verdict"><div class="lab">{esc(verdict_lab)}</div><q>{esc(verdict_q)}</q></div>' if verdict_q else ''
+        right = ''.join(f'<div class="box" style="margin-bottom:14px"><h4>{esc(s["h"])}</h4>{blocks_html(s["blocks"]).replace("<ul>", "<ol>", 1).replace("</ul>", "</ol>") if s["blocks"] and s["blocks"][0]["t"] == "ul" else blocks_html(s["blocks"])}</div>' for s in side)
+        body += f'<div class="tk"><div class="box"><h4>오늘의 핵심 판단</h4>{blocks_html(main)}</div><div>{right}</div></div>'
+        if tiers_html:
+            body += f'<h3>투자 우선순위 <span class="pill gpt">GPT 분석</span></h3>{tier_note}{tiers_html}'
+        if R['oneline']:
+            body += f'<div class="oneline"><div class="lab">채널 원문 한줄 요약 <span class="pill tg">채널 원문</span></div>{esc(R["oneline"])}</div>'
+        hw = ' '.join(norm(b['text']) for b in howto)
+        body += (f'<div class="howto"><b>읽는 법.</b> {html.escape(hw)} <span class="pill gpt">GPT 분석</span>은 ChatGPT 프로젝트 「{ENGINE}」 분석 원문, '
+                 f'<span class="pill tg">채널 원문</span>은 5개 채널 게시물 요약, <span class="vref" style="margin:0">교차확인</span>은 GPT가 외부 자료로 확인했다고 표시한 출처다.</div>')
+        add_sec('핵심 요약', 'Key Takeaways', body)
+
+    # ---------- 02 mention chart
+    if R['top']:
+        legend = ''.join(f'<span class="lg"><i style="background:{c[1]}"></i>{esc(c[0])}</span>' for c in CH.values())
+        rows = ''.join(
+            f'<tr><td class="hm">{t["rank"]}</td><td class="nw"><b>{esc(t["label"])}</b></td><td class="n"><b>{t["total"]}</b></td>'
+            f'<td>{esc(t["breakdown"])}</td><td class="nw">{esc(gpt_verdict(t["label"]) or "-")}</td></tr>'
+            for t in R['top'])
+        notes = ''.join(f'<p class="note">{esc(n)}</p>' for n in R['notes'])
+        cn = f'<p class="note">채널 비고: {esc(R["chan_note"])}</p>' if R['chan_note'] else ''
+        nxt = f'<p class="note"><b>차순위</b>: {esc(R["next"])}</p>' if R['next'] else ''
+        body = (f'<div class="box">{mention_svg(R["top"])}{mention_svg(R["top"], W=420, L=124, R_=60, fs=15, cls="chart narrow")}<div class="legend">{legend}</div></div>'
+                f'<div class="two" style="margin-top:16px"><div class="box"><h4>채널별 분포</h4><table><tr><th class="hm">순위</th><th>종목</th><th class="n">합계</th><th>채널 분포</th><th>GPT 판정</th></tr>{rows}</table></div>'
+                f'<div class="box"><h4>집계 기준</h4>{notes}{nxt}{cn}<div class="fix" style="margin-top:8px"><b class="t">주의: 언급 횟수는 투자 매력도 순위가 아니다.</b><br>'
+                f'게시물 언급 횟수는 투자자 관심도의 표본이며, 같은 기사·리포트의 채널 간 중복 공유가 포함된다 (GPT 분석 원문 취지).</div></div></div>')
+        add_sec('최다 언급 종목', '5개 채널 합산 · 서로 다른 게시물 수 기준', body)
+
+    # ---------- analysis sections in order
+    for s in secs:
+        if s is S_sum: continue
+        t = s['title']
+        if s is S_top:
+            cards = []
+            used_top = set()
+            for i, sb in enumerate(s['subs']):
+                hits = [g for g, _ in find_groups(R, sb['name'], sb['code'], secs=(2,), allow_body=False)]
+                top = next((g for g in hits if g['kind'] == 'top'), None)
+                if top: used_top.add(top['id'])
+                rk = top['rank'] if top else i + 1
+                lab = ('🔥 ' if rk == 1 else '') + f'언급 {rk}위'
+                cards.append(card_html(R, sb, lab, groups=hits, top=top))
+            for g in R['top']:
+                if g['id'] not in used_top:
+                    fake = {'name': g['label'], 'code': '', 'tag': '', 'blocks': [], 'meta': {'verdict': '', 'mention': '', 'channels': '', 'extra': []}}
+                    cards.append(card_html(R, fake, f'언급 {g["rank"]}위', groups=[g], top=g))
+            intro = blocks_html(s['blocks'])
+            add_sec(t, '핵심 논리 · 촉매 · 리스크 · GPT 판단', (f'<div class="common">{intro}</div>' if intro else '') + ''.join(cards), pb=True)
+            continue
+        if s is S_str:
+            body = []
+            for sb in s['subs']:
+                if re.match(r'^\d+$', sb['title']): continue
+                ps = [b for b in sb['blocks'] if b['t'] == 'p']
+                if ps and all(re.match(r'^\S+ 시나리오\s*:', b['text']) for b in ps):
+                    cards = []
+                    for b in ps:
+                        k, v = b['text'].split(':', 1)
+                        c = 'bull' if '강세' in k else ('bear' if '약세' in k else 'base')
+                        cards.append(f'<div class="scen {c}"><div class="sn">{esc(k)}</div><p>{esc(v)}{vref_html(b["vrefs"])}</p></div>')
+                    body.append(f'<h3>{esc(sb["title"])}</h3><div class="scens">{"".join(cards)}</div>')
+                elif any(re.match(r'^(신규|기존|단기)', b['text']) for b in ps):
+                    pls = []; rest = []
+                    colors = {'신규': '#0f766e', '기존': '#2563eb', '단기': '#7c3aed'}
+                    for b in sb['blocks']:
+                        m = re.match(r'^(신규 투자자|기존 보유자|단기 트레이더|신규|기존|단기)\S*\s', b.get('text', '')) if b['t'] == 'p' else None
+                        if m:
+                            k = m.group(1); col = colors[k[:2]]
+                            name = {'신규': '신규 투자자', '기존': '기존 보유자', '단기': '단기 트레이더'}[k[:2]]
+                            pls.append(f'<div class="pl"><span class="pt" style="background:{col}">{name}</span><p style="margin:0">{esc(b["text"])}</p></div>')
+                        else:
+                            rest.append(b)
+                    body.append(f'<h3>{esc(sb["title"])}</h3><div class="play">{"".join(pls)}</div>' + (f'<div class="fix" style="margin-top:12px">{blocks_html(rest)}</div>' if rest else ''))
+                else:
+                    body.append(theme_html(sb, '🎯'))
+            if body:
+                add_sec(t, '시나리오 · 투자자별 행동 기준 (우선순위는 01 핵심 요약)', ''.join(body), pb=True)
+            continue
+        if s is S_sch:
+            items = []
+            for b in s['blocks']:
+                if b['t'] == 'table':
+                    for r in b['rows']:
+                        items.append(f'<li><b>{rich(r[0])}</b><span>{" · ".join(rich(c) for c in r[1:] if c)}</span></li>')
+                    continue
+                if b['t'] != 'ul':
+                    items.append(f'<li><span></span><span>{esc(b.get("text", ""))}</span></li>'); continue
+                for it in b['items']:
+                    tx = norm(it['text']); m = re.match(r'^(.+?(?:KST|일|월)):\s*(.+)$', tx)
+                    k, v = (m.group(1), m.group(2)) if m else ('', tx)
+                    items.append(f'<li><b>{html.escape(k)}</b><span>{html.escape(v)}{vref_html(it["vrefs"])}</span></li>')
+            add_sec(t, 'GPT 분석 · 일정', f'<ul class="sched">{"".join(items)}</ul>')
+            continue
+        if s is S_con:
+            ps = []; scope = []
+            for b in s['blocks']:
+                (scope if b.get('text', '').startswith('자료 범위') else ps).append(b)
+            body = '<div class="concl" style="margin-top:0"><div class="lab">최종 결론 · GPT 분석</div>' + ''.join(f'<p>{esc(b["text"])}{vref_html(b["vrefs"])}</p>' if b['t'] == 'p' else blocks_html([b]) for b in ps) + '</div>'
+            if scope: body += '<div class="howto">' + blocks_html(scope) + '</div>'
+            for sb in s['subs']:
+                if re.search(r'(한계|자료 범위|확정성)', sb['title']) and not any(b['t'] == 'table' for b in sb['blocks']):
+                    body += f'<div class="howto"><b>{esc(strip_heading(sb["title"]))}.</b> ' + blocks_html(sb['blocks']) + '</div>'
+                else:
+                    body += f'<div class="theme" style="margin-top:16px">' + theme_html(sb, '🎯')[len('<div class="theme">'):]
+            add_sec('최종 결론', 'Conclusion', body)
+            continue
+        if s is S_mac:
+            th = [theme_html(sb) for sb in s['subs']]
+            intro = blocks_html(s['blocks'])
+            # channel raw macro data
+            raw = []
+            if mac_close:
+                mac_close['used'] = True
+                trs = ''.join(f'<tr><td>{esc(a)}</td><td class="n">{esc(b)}</td><td class="n {"up" if c.startswith("+") else ("dn" if c.startswith("-") else "")}">{esc(c) or "-"}</td></tr>' for a, b, c in close_rows)
+                raw.append(f'<div class="box"><h4>{esc(mac_close["label"])} <a class="fs" href="#{mac_close["id"]}">출처</a></h4>'
+                           f'<table class="mtable"><tr><th>지표</th><th class="n">값</th><th class="n">등락</th></tr>{trs}</table>'
+                           + ''.join(f'<p class="datanote">{esc(n)}.</p>' for n in close_notes) + chips_for(R, [mac_close]) + '</div>')
+            others = [g for g in R['groups'] if g['sec'] == 4 and g is not mac_close and g['kind'] != 'disc']
+            facts = ''.join(f'<li><span class="pill tg">채널</span><b class="k">{esc(g["label"])}</b>{" ".join(esc(x) for x in g["text"])}{links_html(g)}</li>' for g in others)
+            for g in others: g['used'] = True
+            disc = [g for g in R['groups'] if g['kind'] == 'disc']
+            dl = ''
+            if disc:
+                for g in disc: g['used'] = True
+                dl = '<div class="box" style="margin-top:16px"><h4>주요 공시 <span class="pill tg">채널 원문</span></h4><table><tr><th>공시</th><th class="n">출처</th></tr>' + ''.join(
+                    f'<tr><td>{esc(g["text"][0] if g["text"] else g["label"])}</td><td class="n">' + ' '.join(f'<a href="{esc(r["url"])}" target="_blank" rel="noopener">{esc(chname(r["user"]))} {esc(r["dlabel"])}</a>' for r in g['rows']) + '</td></tr>' for g in disc) + '</table></div>'
+            rawh = (f'<h3>채널 원문 데이터 <span class="pill tg">채널 원문</span></h3>'
+                    f'<div class="two"><div>{"".join(raw)}</div><div class="box"><h4>금리 · 유가 · 환율 · 수급</h4><ul class="facts" style="margin:0">{facts}</ul></div></div>{dl}')
+            add_sec(t, 'GPT 분석 + 채널 원문 매크로·수급·공시', (f'<div class="common">{intro}</div>' if intro else '') + ''.join(th) + rawh, pb=True)
+            continue
+        # generic: cards / minis / themes
+        if s['subs'] and all(sb.get('pseudo') for sb in s['subs']):
+            minis = []
+            for sb in s['subs']:
+                hits = find_groups(R, sb['name'], sb['code'], secs=(3, 4))
+                groups = [g for g, _ in hits]; cl = {g['id']: c for g, c in hits if c}
+                raw = []
+                for g in groups:
+                    raw += cl.get(g['id']) or g['text']
+                rawh = ('<p class="note"><span class="pill tg">채널 원문</span>' + ' / '.join(esc(x) for x in raw) + '</p>') if raw else ''
+                vd = sb['meta']['verdict']
+                minis.append(f'<div class="mini" style="background:#fff"><h5>{esc(sb["name"])} <span class="pill {"pend" if vd in ("관망", "회피") else "ok"}">{esc(vd)}</span></h5>'
+                             f'{blocks_html(sb["blocks"])}{rawh}{chips_for(R, groups)}</div>')
+            intro = blocks_html(s['blocks'])
+            add_sec(t, '종목별 GPT 판정 · 채널 원문', (f'<div class="common">{intro}</div>' if intro else '') + f'<div class="minis">{"".join(minis)}</div>', pb=False)
+            continue
+        if s['subs'] and any(split_name(sb['title'])[0] for sb in s['subs']) and s is not S_mac and ('종목' in t or '소부장' in t or '실적' in t or '이벤트' in t):
+            cards = []
+            for sb in s['subs']:
+                hits = find_groups(R, sb['name'], sb['code'], secs=(3, 4))
+                groups = [g for g, _ in hits]; cl = {g['id']: c for g, c in hits if c}
+                lab = '실적·이벤트' if ('실적' in t or '이벤트' in t) else ('소부장' if '소부장' in t else t[:8])
+                if re.match(r'^(Part\s+[IVX]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+)\b', t) and lab == t[:8]:
+                    lab = '종목 분석' if '종목' in t else strip_heading(re.sub(r'^Part\s+[IVX]+\.?\s*', '', t))[:8]
+                top = None
+                if not S_top or s is not S_top:
+                    th_ = [g for g, _ in find_groups(R, sb['name'], sb['code'], secs=(2,), allow_body=False) if g['kind'] == 'top' and not g['used']]
+                    if th_ and len(clean_name(sb['name'])) <= 20:
+                        top = th_[0]; groups = [top] + [g for g in groups if g is not top]
+                        lab = ('🔥 ' if top['rank'] == 1 else '') + f'언급 {top["rank"]}위'
+                if not sb['meta']['verdict']:
+                    v = gpt_verdict(sb['name']) if top else ''
+                    if v: sb['meta']['verdict'] = v
+                cards.append(card_html(R, sb, lab, alt=top is None, groups=groups, clauses=cl, top=top))
+            intro = blocks_html(s['blocks'])
+            add_sec(t, '핵심 논리 · 촉매 · 리스크 · GPT 판단', (f'<div class="common">{intro}</div>' if intro else '') + ''.join(cards), pb=True)
+            continue
+        th = [theme_html(sb) for sb in s['subs']]
+        intro = blocks_html(s['blocks'])
+        add_sec(t, 'GPT 분석', (f'<div class="box" style="margin-bottom:16px">{intro}</div>' if intro else '') + ''.join(th))
+
+    # ---------- unused channel items
+    rest = [g for g in R['groups'] if (not g['used'] or (g.get('partial') and g['kind'] != 'macro')) and g['sec'] in (3, 4)]
+    if rest:
+        facts = []
+        for g in rest:
+            g['used'] = True
+            links = links_html(g)
+            facts.append(f'<li><span class="pill tg">채널</span><b class="k">{esc(g["label"])}</b>{" ".join(esc(x) for x in g["text"])}{links}</li>')
+        add_sec('기타 특징주 · 이슈', '채널 원문 (GPT 분석 카드에 없는 항목)', f'<div class="theme"><ul class="facts" style="margin-top:0">{"".join(facts)}</ul></div>')
+
+    # ---------- appendix
+    chan_links = OrderedDict((u, 0) for u in CH)
+    for g in R['groups']:
+        for r in g['rows']: chan_links[r['user']] = chan_links.get(r['user'], 0) + 1
+    ap = ['<div class="chanidx">']
+    for u in chan_links:
+        c = R['chan'].get(u, {})
+        posts = f' · 게시물 {"약 " if c.get("approx") else ""}{c["n"]}건' if c else ''
+        ap.append(f'<div class="ci" style="--c:{chcol(u)}"><i></i><b>{esc(chname(u))}</b><span>@{u}{posts}</span><em>{chan_links[u]}건</em></div>')
+    ap.append('</div>')
+    secname = {2: 'TOP 5 최다 언급 종목', 3: '특징주·이슈', 4: '매크로·수급·주요 공시'}
+    cur_sec = None
+    for g in R['groups']:
+        if not g['rows']: continue
+        if g['sec'] != cur_sec:
+            if cur_sec is not None: ap.append('</div>')
+            cur_sec = g['sec']
+            ap.append(f'<h3 class="apsec">{esc(R["sec_titles"].get(g["sec"], secname.get(g["sec"], "")) if g["sec"] != 2 else secname[2])}</h3><div class="apgrid">')
+        title = (f'{g["rank"]}위 · ' if g['kind'] == 'top' else (g.get('num', '') + ' ' if g.get('num') else '')) + g['label']
+        ap.append(f'<div class="apg" id="{g["id"]}"><div class="apgh"><b>{esc(title)}</b><span>{len(g["rows"])}건</span></div><ul>')
+        for r in g['rows']:
+            ap.append(f'<li><span class="cdot" style="--c:{chcol(r["user"])}"></span><span class="cn">{esc(chname(r["user"]))}</span><span class="tm">{esc(r["dlabel"])}</span>'
+                      f'<a href="{esc(r["url"])}" target="_blank" rel="noopener">{esc(r["url"].replace("https://", ""))}</a></li>')
+        ap.append('</ul></div>')
+    if cur_sec is not None: ap.append('</div>')
+    # GPT external refs
+    vrefs = OrderedDict()
+    def collect(blocks, ctx):
+        for b in blocks:
+            for v in b.get('vrefs', []): vrefs.setdefault(v, []).append(ctx)
+            for it in b.get('items', []):
+                for v in it['vrefs']: vrefs.setdefault(v, []).append(ctx)
+    for s in secs:
+        collect(s['blocks'], s['title'])
+        for sb in s['subs']: collect(sb['blocks'], sb['name'] if not re.match(r'^\d+$', sb['name']) else s['title'])
+    if vrefs:
+        ap.append('<h3 class="apsec">GPT 교차확인 외부 출처</h3><div class="apg"><ul>')
+        for (nm, dom), ctxs in vrefs.items():
+            ctx = ', '.join(OrderedDict.fromkeys(norm(c) for c in ctxs))
+            link = f'<a href="https://{esc(dom)}" target="_blank" rel="noopener">{esc(dom)}</a>' if dom else ''
+            ap.append(f'<li><span class="cdot" style="--c:#64748b"></span><span class="cn">{esc(nm)}</span>{link}<small>인용 위치: {esc(ctx)}</small></li>')
+        ap.append('</ul><p class="fine" style="margin:6px 0 0">ChatGPT 답변의 인용 표시에는 사이트 이름만 남아 있어 개별 기사 URL은 제공되지 않음 (도메인만 표기).</p></div>')
+    add_sec('출처 부록', f'원문 링크 {n_links}건 (고유 게시물 {n_uniq}개) · 채널순 정렬',
+            '<p class="note">각 링크를 누르면 텔레그램 원문 게시물로 이동합니다. 시각은 KST이며 수집 구간 기준으로 날짜를 붙였습니다.</p>' + ''.join(ap), pb=True)
+
+    # ---------- page
+    css = open(os.path.join(SITE, 'style.css'), encoding='utf-8').read() + EXTRA_CSS
+    title_line = norm(A['title']) or f'{d.month}월 {d.day}일 텔레그램 주식 리서치'
+    hero = (f'<header class="hero"><div class="wrap"><div class="kicker"><span>DAILY REPORT</span><span>13시 정기 리포트</span><span>{len(R["chan"]) or 5}개 채널 통합</span></div>'
+            f'<h1>텔레그램 주식채널 데일리 리포트</h1><div class="date">{date} ({wk}) · {esc(title_line)}</div>'
+            f'<dl class="meta"><div><dt>수집 구간</dt><dd>{esc(R["window"])}</dd></div><div><dt>분석 기준시각</dt><dd>{esc(asof or "-")}{f'<small style="display:block;font-size:11.5px;font-weight:600;color:#cbd5e1;margin-top:2px">{esc(asof_note)}</small>' if asof_note and asof else ''}</dd></div>'
+            f'<div><dt>분석 엔진</dt><dd>ChatGPT 프로젝트 「{ENGINE}」</dd></div></dl>'
+            f'<div class="chans">{chans_html}</div><nav class="toc">{"".join(toc)}</nav></div></header>')
+    foot = (f'<footer><div class="wrap"><p><b>텔레그램 주식채널 데일리 리포트 · {date}</b></p>'
+            f'<p>공개 텔레그램 채널 5곳({", ".join(esc(c["name"]) for c in R["chan"].values())})의 {esc(R["window"])} 게시물을 수집하고, ChatGPT 프로젝트 「{ENGINE}」 분석 결과를 정리한 자료입니다. 수치는 채널 게시물과 GPT 분석 원문을 그대로 옮겼으며 독립 검증이 끝나지 않은 항목이 포함될 수 있습니다.</p>'
+            f'<p><b>투자 권유가 아닙니다.</b> 모든 내용은 정보 제공 목적이며, 투자 판단과 그 결과에 대한 책임은 투자자 본인에게 있습니다. 최신 가격·공시를 확인한 뒤 판단하세요.</p></div></footer>')
+    page = (f'<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>텔레그램 주식채널 데일리 리포트 · {date}</title><style>{css}</style></head><body>{hero}'
+            f'<div class="wrap"><div class="kpis">{"".join(kpis)}</div>{"".join(sections_html)}</div>{foot}</body></html>')
+    for bad in ('—', '–', '―'):
+        assert bad not in page, f'dash {bad!r} left in output'
+    assert '&amp;#x20;' not in page and '&#x20;' not in page and '**' not in page
+    out = os.path.join(out_dir, f'daily-{date}.html')
+    open(out, 'w', encoding='utf-8').write(page)
+    info = dict(top=R['top'], verdict=None, window=R['window'], total=total_posts, approx=approx, nchan=len(R['chan']), links=n_links, uniq=n_uniq)
+    if MVD:
+        info['verdict'] = (MVD[1], MVD[2].rstrip('.'))
+    info['tiers'] = []
+    if S_str:
+        for sb in S_str['subs']:
+            if re.match(r'^\d+$', sb['title']) and sb['blocks']:
+                info['tiers'].append(sb['blocks'][0]['text'].split(' — ')[0])
+    if not info['tiers'] and prio_rows:
+        info['tiers'] = [nm for _, nm, _, _ in prio_rows]
+    return out, info
+
+# ---------------------------------------------------------------- index
+def update_index(date, info, out_dir):
+    path = os.path.join(out_dir, 'index.html')
+    s = open(path, encoding='utf-8').read()
+    d = datetime.date.fromisoformat(date)
+    top = '·'.join(f'{re.sub(r"\s*\(.*?\)", "", t["label"])} {t["total"]}' for t in info['top'])
+    parts = [f'{info["window"]} {info["nchan"]}채널 {"약 " if info["approx"] else ""}{info["total"]}건']
+    if info.get('verdict'): parts.append(f'최종 판정 {info["verdict"][0]}' + (f'({info["verdict"][1]})' if info['verdict'][1] else ''))
+    if top: parts.append(f'최다 언급 {top}')
+    if info.get('tiers'): parts.append('우선순위 ' + '·'.join(info['tiers']))
+    parts.append(f'출처 링크 {info["links"]}건')
+    summary = norm(' · '.join(parts)) + '.'
+    art = (f'\n   <article class="rep" id="daily-{date}">\n    <div class="d">{date}<small>{WEEK[d.weekday()]}요일 · 13시 데일리</small></div>\n    <div>\n'
+           f'     <h2>텔레그램 주식채널 데일리 리포트 <span class="badge">최신</span></h2>\n     <p>{html.escape(summary)}</p>\n    </div>\n'
+           f'    <div class="acts">\n     <a class="html" href="daily-{date}.html">HTML</a>\n     <a class="pdf" href="daily-{date}.pdf">PDF</a>\n    </div>\n   </article>\n')
+    m = re.search(r'(<div class="reports">)(.*?)(\n  </div>\n  <div class="box note">)', s, re.S)
+    if not m:
+        raise SystemExit('index.html: <div class="reports"> block not found')
+    inner = m.group(2)
+    arts = re.findall(r'\n\s*<article class="rep".*?</article>\n', inner, re.S)
+    arts = [a for a in arts if f'id="daily-{date}"' not in a]
+    arts = [a.replace(' <span class="badge">최신</span>', '') for a in arts]
+    arts.append(art)
+    def dkey(a):
+        mm = re.search(r'<div class="d">(\d{4}-\d{2}-\d{2})', a); return mm.group(1) if mm else ''
+    arts.sort(key=dkey, reverse=True)  # stable: same-day order kept, new daily goes after existing same-day items
+    # newest-date daily first among same date
+    arts.sort(key=lambda a: (dkey(a), 'id="daily-' in a), reverse=True)
+    s = s[:m.start(2)] + ''.join(arts) + s[m.end(2):]
+    if 'make_daily.py' not in s:
+        s = s.replace('<p><b>투자 권유가 아닙니다.</b></p>\n </div>\n</footer>',
+                      '<p>13시 데일리: <code>python3 make_daily.py --date YYYY-MM-DD</code> (tg-digest/날짜/analysis.md + report.md → daily-날짜.html/pdf, 목록 자동 갱신).</p>\n  <p><b>투자 권유가 아닙니다.</b></p>\n </div>\n</footer>')
+    open(path, 'w', encoding='utf-8').write(s)
+    return summary
+
+def chrome(args):
+    subprocess.run(['google-chrome', '--headless=new', '--no-sandbox', '--disable-gpu', '--hide-scrollbars'] + args,
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--date', default=datetime.date.today().isoformat())
+    ap.add_argument('--src', help='analysis.md, report.md 폴더 (기본 /workspace/tg-digest/DATE)')
+    ap.add_argument('--out', default=SITE)
+    ap.add_argument('--no-pdf', action='store_true')
+    ap.add_argument('--no-index', action='store_true')
+    a = ap.parse_args()
+    src = a.src or f'/workspace/tg-digest/{a.date}'
+    for f in ('analysis.md', 'report.md'):
+        if not os.path.exists(os.path.join(src, f)):
+            sys.exit(f'missing {os.path.join(src, f)}')
+    html_path, info = build(a.date, src, a.out)
+    print('html   ', html_path)
+    if not a.no_pdf:
+        pdf = os.path.join(a.out, f'daily-{a.date}.pdf'); png = os.path.join(a.out, f'daily-{a.date}-preview.png')
+        chrome(['--no-pdf-header-footer', f'--print-to-pdf={pdf}', 'file://' + html_path])
+        chrome([f'--screenshot={png}', '--window-size=1280,1800', 'file://' + html_path])
+        try:
+            pages = subprocess.run(['pdfinfo', pdf], capture_output=True, text=True).stdout
+            pages = re.search(r'Pages:\s+(\d+)', pages).group(1)
+        except Exception:
+            pages = '?'
+        print('pdf    ', pdf, f'({pages} pages)'); print('preview', png)
+    if not a.no_index:
+        print('index  ', update_index(a.date, info, a.out))
+        try:
+            subprocess.run(['/workspace/report-site/publish.sh'], timeout=120)
+            print('published https://loliruriruri.github.io/rpt-ec4da94893a1/')
+        except Exception as e:
+            print('publish failed', e)
+
+if __name__ == '__main__':
+    main()
